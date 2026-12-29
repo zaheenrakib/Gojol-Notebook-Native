@@ -1,6 +1,12 @@
 import React, { createContext, useContext, useState, useCallback, useEffect } from 'react';
 import { SQLiteProvider, useSQLiteContext } from 'expo-sqlite';
-import { supabase } from './supabaseClient';
+import {
+  isNeonOnline,
+  fetchRemoteGojols,
+  submitPendingGojol,
+  updateRemoteGojol,
+  deleteRemoteGojol,
+} from './neonClient';
 import { Gojol, GojolInput } from './types';
 
 interface GojolContextType {
@@ -23,19 +29,9 @@ interface GojolContextType {
 
 const GojolContext = createContext<GojolContextType | null>(null);
 
-// Helper to check connection to Supabase
+// Helper to check connection to Neon Data API
 async function isOnline(): Promise<boolean> {
-  try {
-    const res = await fetch(`${process.env.EXPO_PUBLIC_SUPABASE_URL}/rest/v1/`, {
-      method: 'GET',
-      headers: {
-        'apikey': process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY || ''
-      }
-    });
-    return res.status === 200 || res.status === 401;
-  } catch (e) {
-    return false;
-  }
+  return isNeonOnline();
 }
 
 export async function initializeDatabase(db: any) {
@@ -130,7 +126,7 @@ function GojolProviderInner({ children }: { children: React.ReactNode }) {
     try {
       console.log("Starting database sync...");
 
-      // 1. PUSH local changes to Supabase (where synced = 0)
+      // 1. PUSH local changes to Neon (where synced = 0)
       if (!isMountedRef.current) return;
       const unsynced = await db.getAllAsync<any>(
         'SELECT * FROM gojols WHERE synced = 0'
@@ -139,89 +135,109 @@ function GojolProviderInner({ children }: { children: React.ReactNode }) {
       for (const row of unsynced) {
         if (!isMountedRef.current) return;
         if (row.deleted === 1) {
-          // Soft deleted locally, hard delete on Supabase
-          const { error } = await supabase.from('gojols').delete().eq('id', row.id);
-          if (!error) {
+          // Soft deleted locally, attempt remote delete on Neon
+          const res = await deleteRemoteGojol(row.id);
+          if (res.ok) {
             await db.runAsync('DELETE FROM gojols WHERE id = ?', [row.id]);
-          } else {
-            console.error(`Failed to push deletion of ID ${row.id}:`, error);
-          }
-        } else {
-          // Inserted or updated locally, upsert to Supabase
-          const { error } = await supabase.from('gojols').upsert({
-            id: row.id,
-            title: row.title,
-            artist: row.artist,
-            category: row.category,
-            content: row.content,
-            is_favorite: row.is_favorite === 1,
-            is_approved: row.is_approved === 1,
-            created_at: row.created_at,
-            updated_at: row.updated_at
-          });
-
-          if (!error) {
-            await db.runAsync(
-              'UPDATE gojols SET synced = 1 WHERE id = ?',
-              [row.id]
+          } else if (res.status === 401 || res.status === 403) {
+            console.warn(
+              `Skipped remote delete of ID ${row.id}: anonymous role cannot delete (HTTP ${res.status}).`
             );
           } else {
-            console.error(`Failed to push upsert of ID ${row.id}:`, error);
+            console.error(`Failed to push deletion of ID ${row.id}:`, res.error);
+          }
+        } else if (row.is_approved === 0) {
+          // New pending submission — omit local id so Postgres assigns a collision-free ID
+          const res = await submitPendingGojol({
+            title: row.title,
+            artist: row.artist || null,
+            category: row.category,
+            content: row.content,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+          });
+          if (res.ok) {
+            await db.runAsync('UPDATE gojols SET synced = 1 WHERE id = ?', [row.id]);
+          } else {
+            console.error(`Failed to push pending song ID ${row.id}:`, res.error);
+          }
+        } else {
+          // Approved song edited locally — attempt PATCH on Neon
+          const res = await updateRemoteGojol(row.id, {
+            title: row.title,
+            artist: row.artist || null,
+            category: row.category,
+            content: row.content,
+            is_approved: true,
+            updated_at: row.updated_at,
+          });
+          if (res.ok) {
+            await db.runAsync('UPDATE gojols SET synced = 1 WHERE id = ?', [row.id]);
+          } else if (res.status === 401 || res.status === 403) {
+            console.warn(
+              `Skipped remote update of ID ${row.id}: anonymous role cannot modify approved songs (HTTP ${res.status}).`
+            );
+          } else {
+            console.error(`Failed to push update of ID ${row.id}:`, res.error);
           }
         }
       }
 
-      // 2. PULL remote changes from Supabase (updated_at > last_sync_time)
+      // 2. PULL remote changes from Neon (force full pull if local DB is empty or switching to Neon)
+      const countRow = await db.getFirstAsync<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM gojols WHERE deleted = 0'
+      );
+      const neonSyncMeta = await db.getFirstAsync<{ value: string }>(
+        "SELECT value FROM sync_metadata WHERE key = 'neon_initial_sync_done'"
+      );
       const syncMeta = await db.getFirstAsync<{ value: string }>(
         "SELECT value FROM sync_metadata WHERE key = 'last_sync_time'"
       );
-      const lastSyncTime = syncMeta ? syncMeta.value : null;
+      const needsFullPull = !countRow || countRow.cnt === 0 || !neonSyncMeta;
+      const lastSyncTime = needsFullPull ? null : (syncMeta ? syncMeta.value : null);
 
-      let query = supabase.from('gojols').select('*');
-      if (lastSyncTime) {
-        query = query.gt('updated_at', lastSyncTime);
-      }
+      const remoteData = await fetchRemoteGojols(lastSyncTime);
 
-      const { data: remoteData, error: pullError } = await query;
-      if (pullError) {
-        throw pullError;
-      }
-
-      if (remoteData && remoteData.length > 0) {
-        console.log(`Pulled ${remoteData.length} changes from Supabase.`);
-        for (const item of remoteData) {
-          // Check if item exists locally
-          const localItem = await db.getFirstAsync<{ id: number; updated_at: string }>(
-            'SELECT id, updated_at FROM gojols WHERE id = ?',
-            [item.id]
-          );
-
-          const isFavoriteVal = item.is_favorite ? 1 : 0;
-          const isApprovedVal = item.is_approved ? 1 : 0;
-
-          if (!localItem) {
-            // New record from server
-            await db.runAsync(
-              'INSERT INTO gojols (id, title, artist, category, content, is_favorite, is_approved, created_at, updated_at, synced, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)',
-              [item.id, item.title, item.artist || null, item.category, item.content, isFavoriteVal, isApprovedVal, item.created_at, item.updated_at]
+      if (remoteData.length > 0) {
+        console.log(`Pulled ${remoteData.length} changes from Neon.`);
+        await db.withTransactionAsync(async () => {
+          for (const item of remoteData) {
+            // Check if item exists locally
+            const localItem = await db.getFirstAsync<{ id: number; updated_at: string; is_favorite: number }>(
+              'SELECT id, updated_at, is_favorite FROM gojols WHERE id = ?',
+              [item.id]
             );
-          } else {
-            // Existing record, update if remote is newer
-            const remoteTime = new Date(item.updated_at).getTime();
-            const localTime = new Date(localItem.updated_at).getTime();
 
-            if (remoteTime > localTime) {
+            const isApprovedVal = item.is_approved ? 1 : 0;
+
+            if (!localItem) {
+              const isFavoriteVal = item.is_favorite ? 1 : 0;
+              // New record from server
               await db.runAsync(
-                'UPDATE gojols SET title = ?, artist = ?, category = ?, content = ?, is_favorite = ?, is_approved = ?, created_at = ?, updated_at = ?, synced = 1, deleted = 0 WHERE id = ?',
-                [item.title, item.artist || null, item.category, item.content, isFavoriteVal, isApprovedVal, item.created_at, item.updated_at, item.id]
+                'INSERT INTO gojols (id, title, artist, category, content, is_favorite, is_approved, created_at, updated_at, synced, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)',
+                [item.id, item.title, item.artist || null, item.category, item.content, isFavoriteVal, isApprovedVal, item.created_at, item.updated_at]
               );
+            } else {
+              // Existing record, update if remote is newer while preserving local favorite state
+              const remoteTime = new Date(item.updated_at).getTime();
+              const localTime = new Date(localItem.updated_at).getTime();
+
+              if (remoteTime > localTime) {
+                await db.runAsync(
+                  'UPDATE gojols SET title = ?, artist = ?, category = ?, content = ?, is_favorite = ?, is_approved = ?, created_at = ?, updated_at = ?, synced = 1, deleted = 0 WHERE id = ?',
+                  [item.title, item.artist || null, item.category, item.content, localItem.is_favorite, isApprovedVal, item.created_at, item.updated_at, item.id]
+                );
+              }
             }
           }
-        }
+        });
       }
 
-      // 3. Update last sync time
+      // 3. Update sync metadata
       const currentSyncTime = new Date().toISOString();
+      await db.runAsync(
+        "INSERT INTO sync_metadata (key, value) VALUES ('neon_initial_sync_done', 'true') ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+      );
       await db.runAsync(
         "INSERT INTO sync_metadata (key, value) VALUES ('last_sync_time', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         [currentSyncTime]
@@ -338,13 +354,13 @@ function GojolProviderInner({ children }: { children: React.ReactNode }) {
 
   const toggleFavorite = useCallback(async (id: number, isFavorite: boolean): Promise<void> => {
     const favValue = isFavorite ? 1 : 0;
+    // Keep favorites local per device so one user's favorite doesn't affect everyone
     await db.runAsync(
-      'UPDATE gojols SET is_favorite = ?, synced = 0, updated_at = ? WHERE id = ?',
-      [favValue, new Date().toISOString(), id]
+      'UPDATE gojols SET is_favorite = ? WHERE id = ?',
+      [favValue, id]
     );
     refreshDb();
-    syncData(); // Attempt background sync
-  }, [db, refreshDb, syncData]);
+  }, [db, refreshDb]);
 
   const approveGojol = useCallback(async (id: number): Promise<void> => {
     await db.runAsync(

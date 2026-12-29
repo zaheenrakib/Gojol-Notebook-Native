@@ -13,15 +13,15 @@
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_SUPABASE_URL": "https://ldhdrrjmjodlcmgydcne.supabase.co",
-        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_SEGMaFW4OhtlNt5LHgJ4LA_ah2AaoLx",
+        "EXPO_PUBLIC_NEON_DATA_API_URL": "https://ep-damp-tooth-bovtv34c.apirest.c-11.us-east-2.aws.neon.tech/neondb/rest/v1",
+        "EXPO_PUBLIC_NEON_AUTH_URL": "https://ep-damp-tooth-bovtv34c.neonauth.c-11.us-east-2.aws.neon.tech/neondb/auth",
         "EXPO_PUBLIC_ADMIN_PASSCODE": "@Admin123"
       }
     },
     "production": {
       "env": {
-        "EXPO_PUBLIC_SUPABASE_URL": "https://ldhdrrjmjodlcmgydcne.supabase.co",
-        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_SEGMaFW4OhtlNt5LHgJ4LA_ah2AaoLx",
+        "EXPO_PUBLIC_NEON_DATA_API_URL": "https://ep-damp-tooth-bovtv34c.apirest.c-11.us-east-2.aws.neon.tech/neondb/rest/v1",
+        "EXPO_PUBLIC_NEON_AUTH_URL": "https://ep-damp-tooth-bovtv34c.neonauth.c-11.us-east-2.aws.neon.tech/neondb/auth",
         "EXPO_PUBLIC_ADMIN_PASSCODE": "@Admin123"
       }
     }

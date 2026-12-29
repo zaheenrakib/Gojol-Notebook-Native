@@ -270,7 +270,7 @@ export default function HomeScreen() {
 
       const importResult = await importDatabase(fileContent);
       if (importResult.success) {
-        Alert.alert('Success', `Successfully imported and restored ${importResult.count} songs! Data will sync to Supabase in the background.`);
+        Alert.alert('Success', `Successfully imported and restored ${importResult.count} songs! Data will sync to Neon in the background.`);
       }
     } catch (e) {
       console.error("Import failed:", e);
