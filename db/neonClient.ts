@@ -34,8 +34,24 @@ export function isNeonConfigured(): boolean {
   return Boolean(DATA_API_URL && AUTH_URL);
 }
 
-async function fetchAnonymousToken(forceRefresh = false): Promise<string | null> {
-  if (!AUTH_URL) return null;
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 15_000
+): Promise<Response> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, controller ? { ...options, signal: controller.signal } : options);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function fetchAnonymousToken(forceRefresh = false): Promise<string> {
+  if (!AUTH_URL) {
+    throw new Error('Neon Auth URL is missing in app configuration.');
+  }
 
   const now = Date.now();
   if (!forceRefresh && cachedToken && cachedToken.expiresAtMs - 60_000 > now) {
@@ -43,35 +59,57 @@ async function fetchAnonymousToken(forceRefresh = false): Promise<string | null>
   }
 
   if (inFlightTokenPromise) {
-    return inFlightTokenPromise;
+    const existing = await inFlightTokenPromise;
+    if (!existing) throw new Error('Unable to acquire Neon Auth token.');
+    return existing;
   }
 
+  let lastErr: Error | null = null;
+
   inFlightTokenPromise = (async () => {
-    try {
-      const res = await fetch(`${AUTH_URL}/token/anonymous`, { method: 'GET' });
-      if (!res.ok) {
-        console.warn(`Neon Auth anonymous token request failed: HTTP ${res.status}`);
-        return null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetchWithTimeout(`${AUTH_URL}/token/anonymous`, { method: 'GET' }, 15_000);
+        if (!res.ok) {
+          const body = await res.text().catch(() => '');
+          lastErr = new Error(`Neon Auth failed (HTTP ${res.status})${body ? `: ${body.slice(0, 120)}` : ''}`);
+          if (attempt === 0 && res.status >= 500) continue;
+          return null;
+        }
+        const data = await res.json();
+        if (!data?.token) {
+          lastErr = new Error('Neon Auth returned no token.');
+          return null;
+        }
+        const expiresAtMs =
+          typeof data.expires_at === 'number'
+            ? data.expires_at * 1000
+            : Date.now() + 50 * 60_000;
+        cachedToken = { token: data.token, expiresAtMs };
+        return data.token;
+      } catch (err: any) {
+        const msg =
+          err?.name === 'AbortError'
+            ? 'Neon Auth request timed out.'
+            : err?.message || String(err);
+        lastErr = new Error(`Neon Auth network error: ${msg}`);
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 800));
+        }
       }
-      const data = await res.json();
-      if (!data?.token) {
-        return null;
-      }
-      const expiresAtMs =
-        typeof data.expires_at === 'number'
-          ? data.expires_at * 1000
-          : Date.now() + 50 * 60_000;
-      cachedToken = { token: data.token, expiresAtMs };
-      return data.token;
-    } catch (err) {
-      console.warn('Failed to fetch Neon anonymous token:', err);
-      return null;
-    } finally {
-      inFlightTokenPromise = null;
     }
+    return null;
   })();
 
-  return inFlightTokenPromise;
+  try {
+    const token = await inFlightTokenPromise;
+    if (!token) {
+      throw lastErr || new Error('Unable to acquire Neon Auth token.');
+    }
+    return token;
+  } finally {
+    inFlightTokenPromise = null;
+  }
 }
 
 async function neonFetch(
@@ -80,36 +118,41 @@ async function neonFetch(
   retryOnUnauthorized = true
 ): Promise<Response> {
   if (!DATA_API_URL) {
-    throw new Error('Neon Data API URL is not configured.');
+    throw new Error('Neon Data API URL is missing in app configuration.');
   }
 
   const token = await fetchAnonymousToken(false);
-  if (!token) {
-    throw new Error('Unable to acquire Neon Auth token.');
-  }
 
   const headers: Record<string, string> = {
     ...(options.headers as Record<string, string> | undefined),
     Authorization: `Bearer ${token}`,
   };
 
-  const res = await fetch(`${DATA_API_URL}${path}`, {
-    ...options,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetchWithTimeout(`${DATA_API_URL}${path}`, {
+      ...options,
+      headers,
+    }, 20_000);
+  } catch (err: any) {
+    const msg =
+      err?.name === 'AbortError'
+        ? 'Neon Data API request timed out.'
+        : err?.message || String(err);
+    throw new Error(`Neon Data API network error: ${msg}`);
+  }
 
   // Token may have expired or rotated — refresh once and retry
   if (res.status === 401 && retryOnUnauthorized) {
     cachedToken = null;
     const freshToken = await fetchAnonymousToken(true);
-    if (!freshToken) return res;
-    return fetch(`${DATA_API_URL}${path}`, {
+    return fetchWithTimeout(`${DATA_API_URL}${path}`, {
       ...options,
       headers: {
         ...(options.headers as Record<string, string> | undefined),
         Authorization: `Bearer ${freshToken}`,
       },
-    });
+    }, 20_000);
   }
 
   return res;
@@ -126,25 +169,25 @@ export async function isNeonOnline(): Promise<boolean> {
 }
 
 export async function fetchRemoteGojols(sinceIso?: string | null): Promise<RemoteGojol[]> {
-  const pageSize = 500;
+  const pageSize = 250;
   let offset = 0;
   const allRows: RemoteGojol[] = [];
 
   while (true) {
-    const params = new URLSearchParams({
-      select: '*',
-      order: 'id.asc',
-      limit: String(pageSize),
-      offset: String(offset),
-    });
+    const queryParts = [
+      'select=*',
+      'order=id.asc',
+      `limit=${encodeURIComponent(String(pageSize))}`,
+      `offset=${encodeURIComponent(String(offset))}`,
+    ];
     if (sinceIso) {
-      params.append('updated_at', `gt.${sinceIso}`);
+      queryParts.push(`updated_at=gt.${encodeURIComponent(sinceIso)}`);
     }
 
-    const res = await neonFetch(`/gojols?${params.toString()}`, { method: 'GET' });
+    const res = await neonFetch(`/gojols?${queryParts.join('&')}`, { method: 'GET' });
     if (!res.ok) {
       const body = await res.text();
-      throw new Error(`Neon pull failed (HTTP ${res.status}): ${body}`);
+      throw new Error(`Neon pull failed (HTTP ${res.status}): ${body.slice(0, 160)}`);
     }
 
     const page: any[] = await res.json();

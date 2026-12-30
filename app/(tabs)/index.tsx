@@ -26,7 +26,10 @@ export default function HomeScreen() {
     authenticateAdmin, 
     logoutAdmin,
     exportDatabase,
-    importDatabase
+    importDatabase,
+    isSyncing,
+    syncError,
+    syncData,
   } = useGojolDb();
 
   const [gojols, setGojols] = useState<Gojol[]>([]);
@@ -282,6 +285,43 @@ export default function HomeScreen() {
 
   const renderEmptyComponent = () => {
     if (isLoading) return null;
+
+    if (!searchQuery && adminTab === 'approved' && isSyncing) {
+      return (
+        <View style={styles.emptyContainer}>
+          <ActivityIndicator size="large" color={colors.tint} style={{ marginBottom: 14 }} />
+          <Text style={[styles.emptyText, { color: colors.text }]}>
+            Syncing Gojols...
+          </Text>
+          <Text style={[styles.emptySubtext, { color: colors.textSecondary }]}>
+            Downloading your songs from Neon database. Please wait a moment.
+          </Text>
+        </View>
+      );
+    }
+
+    if (!searchQuery && adminTab === 'approved' && syncError) {
+      return (
+        <View style={styles.emptyContainer}>
+          <Music size={48} color={colors.textSecondary} style={{ marginBottom: 12, opacity: 0.5 }} />
+          <Text style={[styles.emptyText, { color: colors.text }]}>
+            Could Not Load Songs
+          </Text>
+          <Text style={[styles.emptySubtext, { color: colors.textSecondary }]}>
+            {syncError}
+          </Text>
+          <Pressable
+            style={[styles.resetButton, { backgroundColor: colors.tint }]}
+            onPress={() => {
+              syncData();
+            }}
+          >
+            <Text style={styles.resetButtonText}>Retry Sync</Text>
+          </Pressable>
+        </View>
+      );
+    }
+
     return (
       <View style={styles.emptyContainer}>
         <Music size={48} color={colors.textSecondary} style={{ marginBottom: 12, opacity: 0.5 }} />
@@ -303,6 +343,15 @@ export default function HomeScreen() {
             }}
           >
             <Text style={styles.resetButtonText}>Reset Search</Text>
+          </Pressable>
+        ) : !isAdmin ? (
+          <Pressable
+            style={[styles.resetButton, { backgroundColor: colors.tint }]}
+            onPress={() => {
+              syncData();
+            }}
+          >
+            <Text style={styles.resetButtonText}>Refresh from Cloud</Text>
           </Pressable>
         ) : null}
       </View>
@@ -433,6 +482,10 @@ export default function HomeScreen() {
                 }
                 renderItem={renderItem}
                 ListEmptyComponent={renderEmptyComponent}
+                refreshing={isSyncing && gojols.length > 0}
+                onRefresh={() => {
+                  syncData();
+                }}
                 contentContainerStyle={styles.listContent}
                 stickyHeaderIndices={stickyHeaderIndices}
                 getItemLayout={getItemLayout}

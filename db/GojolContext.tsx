@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useState, useCallback, useEffect } from 'react';
 import { SQLiteProvider, useSQLiteContext } from 'expo-sqlite';
 import {
-  isNeonOnline,
+  isNeonConfigured,
   fetchRemoteGojols,
   submitPendingGojol,
   updateRemoteGojol,
@@ -22,17 +22,14 @@ interface GojolContextType {
   isAdmin: boolean;
   authenticateAdmin: (passcode: string) => boolean;
   logoutAdmin: () => void;
+  isSyncing: boolean;
+  syncError: string | null;
   syncData: () => Promise<void>;
   exportDatabase: () => Promise<string>;
   importDatabase: (jsonString: string) => Promise<{ success: boolean; count: number }>;
 }
 
 const GojolContext = createContext<GojolContextType | null>(null);
-
-// Helper to check connection to Neon Data API
-async function isOnline(): Promise<boolean> {
-  return isNeonOnline();
-}
 
 export async function initializeDatabase(db: any) {
   // Create tables
@@ -87,7 +84,10 @@ function GojolProviderInner({ children }: { children: React.ReactNode }) {
   const db = useSQLiteContext();
   const [refreshKey, setRefreshKey] = useState(0);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const isMountedRef = React.useRef(true);
+  const isSyncingRef = React.useRef(false);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -116,11 +116,18 @@ function GojolProviderInner({ children }: { children: React.ReactNode }) {
 
   // Background Sync Engine
   const syncData = useCallback(async () => {
-    const online = await isOnline();
-    if (!isMountedRef.current) return;
-    if (!online) {
-      console.log("App is offline, skipping sync.");
+    if (isSyncingRef.current) return;
+    if (!isNeonConfigured()) {
+      const msg = 'Cloud database URLs are missing in this build.';
+      console.warn(msg);
+      if (isMountedRef.current) setSyncError(msg);
       return;
+    }
+
+    isSyncingRef.current = true;
+    if (isMountedRef.current) {
+      setIsSyncing(true);
+      setSyncError(null);
     }
 
     try {
@@ -202,33 +209,25 @@ function GojolProviderInner({ children }: { children: React.ReactNode }) {
         console.log(`Pulled ${remoteData.length} changes from Neon.`);
         await db.withTransactionAsync(async () => {
           for (const item of remoteData) {
-            // Check if item exists locally
-            const localItem = await db.getFirstAsync<{ id: number; updated_at: string; is_favorite: number }>(
-              'SELECT id, updated_at, is_favorite FROM gojols WHERE id = ?',
-              [item.id]
-            );
-
+            const isFavoriteVal = item.is_favorite ? 1 : 0;
             const isApprovedVal = item.is_approved ? 1 : 0;
-
-            if (!localItem) {
-              const isFavoriteVal = item.is_favorite ? 1 : 0;
-              // New record from server
-              await db.runAsync(
-                'INSERT INTO gojols (id, title, artist, category, content, is_favorite, is_approved, created_at, updated_at, synced, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)',
-                [item.id, item.title, item.artist || null, item.category, item.content, isFavoriteVal, isApprovedVal, item.created_at, item.updated_at]
-              );
-            } else {
-              // Existing record, update if remote is newer while preserving local favorite state
-              const remoteTime = new Date(item.updated_at).getTime();
-              const localTime = new Date(localItem.updated_at).getTime();
-
-              if (remoteTime > localTime) {
-                await db.runAsync(
-                  'UPDATE gojols SET title = ?, artist = ?, category = ?, content = ?, is_favorite = ?, is_approved = ?, created_at = ?, updated_at = ?, synced = 1, deleted = 0 WHERE id = ?',
-                  [item.title, item.artist || null, item.category, item.content, localItem.is_favorite, isApprovedVal, item.created_at, item.updated_at, item.id]
-                );
-              }
-            }
+            // Atomic upsert: preserves per-device local is_favorite and avoids per-row SELECT
+            await db.runAsync(
+              `INSERT INTO gojols (id, title, artist, category, content, is_favorite, is_approved, created_at, updated_at, synced, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)
+               ON CONFLICT(id) DO UPDATE SET
+                 title = excluded.title,
+                 artist = excluded.artist,
+                 category = excluded.category,
+                 content = excluded.content,
+                 is_approved = excluded.is_approved,
+                 created_at = excluded.created_at,
+                 updated_at = excluded.updated_at,
+                 synced = 1,
+                 deleted = 0
+               WHERE excluded.updated_at > gojols.updated_at`,
+              [item.id, item.title, item.artist || null, item.category, item.content, isFavoriteVal, isApprovedVal, item.created_at, item.updated_at]
+            );
           }
         });
       }
@@ -244,12 +243,22 @@ function GojolProviderInner({ children }: { children: React.ReactNode }) {
       );
 
       console.log("Database sync completed.");
-      refreshDb();
+      if (isMountedRef.current) {
+        setSyncError(null);
+        refreshDb();
+      }
     } catch (e: any) {
+      const msg = e?.message || 'Unable to sync with Neon database.';
       if (isMountedRef.current) {
         console.error("Sync error:", e);
+        setSyncError(msg);
       } else {
         console.log("Sync cancelled: Database connection closed or component unmounted.");
+      }
+    } finally {
+      isSyncingRef.current = false;
+      if (isMountedRef.current) {
+        setIsSyncing(false);
       }
     }
   }, [db, refreshDb]);
@@ -438,6 +447,8 @@ function GojolProviderInner({ children }: { children: React.ReactNode }) {
       isAdmin,
       authenticateAdmin,
       logoutAdmin,
+      isSyncing,
+      syncError,
       syncData,
       exportDatabase,
       importDatabase
